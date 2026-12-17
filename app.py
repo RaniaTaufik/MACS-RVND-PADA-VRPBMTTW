@@ -242,7 +242,6 @@ def plot_initial_complete_graph(df):
     ax.set_xlabel("X", fontsize=9.5, fontweight='bold', color='#475569')
     ax.set_ylabel("Y", fontsize=9.5, fontweight='bold', color='#475569')
 
-    # 1. Garis Complete Graph berwarna hitam tegas
     edge_alpha = 0.45 if num_nodes <= 25 else (0.25 if num_nodes <= 60 else 0.15)
     for i in range(num_nodes):
         for j in range(i + 1, num_nodes):
@@ -256,7 +255,6 @@ def plot_initial_complete_graph(df):
                 zorder=1
             )
 
-    # 2. Gambar titik Customer (Linehaul & Backhaul) beserta nomor ID
     y_vals = [p[1] for p in pos.values()]
     y_span = (max(y_vals) - min(y_vals)) if max(y_vals) != min(y_vals) else 10.0
     y_offset = y_span * 0.022
@@ -288,7 +286,6 @@ def plot_initial_complete_graph(df):
             ha='center', va='top', zorder=5
         )
 
-    # 3. Gambar titik Depot sebagai lingkaran merah (bukan bintang)
     for i in depot_indices:
         x, y = pos[i]
         ax.scatter(
@@ -301,7 +298,6 @@ def plot_initial_complete_graph(df):
             ha='center', va='top', zorder=7
         )
 
-    # 4. Kotak Keterangan di bawah grafik
     legend_handles = [
         Line2D([0], [0], marker='o', color='w', label='Depot (D0)',
                markerfacecolor='#e63946', markeredgecolor='#1e293b', markersize=9.5),
@@ -360,7 +356,6 @@ def plot_routes_graph(df, routes, title="Graf Rute Perjalanan", selected_route_i
         '#0d9488', '#9333ea', '#be123c', '#0284c7', '#ca8a04'
     ]
 
-    # 1. Gambar garis rute & panah arah
     legend_handles = []
     for idx, r in enumerate(routes):
         r_color = palette[idx % len(palette)]
@@ -394,7 +389,6 @@ def plot_routes_graph(df, routes, title="Graf Rute Perjalanan", selected_route_i
                 zorder=2
             )
 
-    # 2. Gambar titik customer (Linehaul & Backhaul) beserta nomor ID di bawah titik
     y_vals = [p[1] for p in pos.values()]
     y_span = (max(y_vals) - min(y_vals)) if max(y_vals) != min(y_vals) else 10.0
     y_offset = y_span * 0.022
@@ -426,7 +420,6 @@ def plot_routes_graph(df, routes, title="Graf Rute Perjalanan", selected_route_i
             ha='center', va='top', zorder=5
         )
 
-    # 3. Gambar titik Depot sebagai lingkaran merah (bukan bintang)
     for i in depot_indices:
         x, y = pos[i]
         ax.scatter(
@@ -439,7 +432,6 @@ def plot_routes_graph(df, routes, title="Graf Rute Perjalanan", selected_route_i
             ha='center', va='top', zorder=7
         )
 
-    # 4. Tambahkan item simbol ke daftar Keterangan
     legend_handles.extend([
         Line2D([0], [0], marker='o', color='w', label='Depot (D0)',
                markerfacecolor='#e63946', markeredgecolor='#1e293b', markersize=9.5),
@@ -518,6 +510,12 @@ if 'nn_solution' not in st.session_state:
     st.session_state.nn_solution = None
 if 'nn_logs' not in st.session_state:
     st.session_state.nn_logs = None
+if 'macs_only_solution' not in st.session_state:
+    st.session_state.macs_only_solution = None
+if 'macs_only_logs' not in st.session_state:
+    st.session_state.macs_only_logs = None
+if 'macs_only_tau' not in st.session_state:
+    st.session_state.macs_only_tau = None
 if 'macs_solution' not in st.session_state:
     st.session_state.macs_solution = None
 if 'capacity' not in st.session_state:
@@ -600,7 +598,7 @@ def render_sidebar():
                 1: "🏠 Halaman Depan",
                 2: "📥 Input Data VRPBMTTW",
                 3: "📍 Proses Nearest Neighbor",
-                4: "⚡ Optimasi MACS-RVND",
+                4: "⚡ Optimasi MACS / MACS-RVND",
                 5: "📊 Output & Hasil Final"
             }
             
@@ -625,7 +623,7 @@ def render_sidebar():
                 st.rerun()
 
 # ==========================================
-# 3. ALGORITMA NEAREST NEIGHBOR, RVND & MACS
+# 3. ALGORITMA NEAREST NEIGHBOR, MACS (INSERTION MOVE), RVND & MACS-RVND
 # ==========================================
 
 def run_nearest_neighbor(df, dist_matrix, time_matrix, capacity, max_time):
@@ -860,6 +858,319 @@ def check_and_eval_route_fast(route_nodes, tipe_arr, demand_arr, serv_arr, dist_
     res = (True, curr_dist, curr_time, load_L, load_B)
     eval_cache[key] = res
     return res
+
+
+def _split_combined_seq_to_routes(seq, tipe_arr, demand_arr, serv_arr, dist_matrix, t_mat, capacity, max_time, eval_cache):
+    """Memecah urutan gabungan [0, ..., 0, ..., 0] menjadi list sub-rute dan mengecek seluruh kendala."""
+    sub_routes = []
+    curr = [0]
+    for node in seq[1:]:
+        curr.append(node)
+        if node == 0:
+            if len(curr) > 2:
+                ok, d, t, lL, lB = check_and_eval_route_fast(curr, tipe_arr, demand_arr, serv_arr, dist_matrix, t_mat, capacity, max_time, eval_cache)
+                if not ok:
+                    return False, []
+                sub_routes.append({
+                    'route_nodes': list(curr),
+                    'total_distance': d,
+                    'total_time': t,
+                    'load_L': lL,
+                    'load_B': lB
+                })
+            curr = [0]
+    if len(curr) > 1:
+        return False, []
+    return True, sub_routes
+
+
+# --- TAHAP 2 REFERENSI PDF: LOCAL SEARCH INSERTION MOVE ---
+def apply_insertion_move_pdf(ant_routes, tipe_arr, demand_arr, serv_arr, dist_matrix, t_mat, capacity, max_time, eval_cache, ant_idx=1, iter_idx=1, record_logs=False):
+    logs = []
+    seq = [0]
+    for r in ant_routes:
+        seq.extend(r['route_nodes'][1:])
+
+    best_routes = [dict(r) for r in ant_routes]
+    best_dist = sum(r['total_distance'] for r in best_routes)
+    any_changed = False
+
+    if record_logs:
+        seq_str = "-".join([f"C{n}" for n in seq])
+        logs.append(f"**Iterasi {iter_idx} — Semut ke-{ant_idx} (Metode Local Search Insertion Move)**")
+        logs.append(f"Rute gabungan awal (Indeks 1..{len(seq)}): `{seq_str}` (Total Jarak: {best_dist:.0f} km)")
+
+    improved = True
+    while improved:
+        improved = False
+        n_seq = len(seq)
+        for i in range(1, n_seq - 1):
+            if seq[i] == 0:
+                continue
+            for j in range(i + 1, n_seq - 1):
+                if seq[j] == 0:
+                    continue
+
+                u_prev, u_curr, u_next = seq[i - 1], seq[i], seq[i + 1]
+                v_curr, v_next = seq[j], seq[j + 1]
+
+                lhs = dist_matrix[u_prev][u_curr] + dist_matrix[u_curr][u_next] + dist_matrix[v_curr][v_next]
+                rhs = dist_matrix[u_prev][u_next] + dist_matrix[v_curr][u_curr] + dist_matrix[u_curr][v_next]
+
+                if record_logs:
+                    logs.append(
+                        f"• Indeks i={i+1} (C{u_curr}) & j={j+1} (C{v_curr}): "
+                        f"c(C{u_prev},C{u_curr})+c(C{u_curr},C{u_next})+c(C{v_curr},C{v_next}) = {lhs:.0f} "
+                        f"{'>' if lhs > rhs else '≤'} "
+                        f"c(C{u_prev},C{u_next})+c(C{v_curr},C{u_curr})+c(C{u_curr},C{v_next}) = {rhs:.0f} "
+                        f"({'memenuhi syarat jarak' if lhs > rhs else 'tidak memenuhi = tetap'})"
+                    )
+
+                if lhs > rhs + 1e-6:
+                    # Pindahkan node pada indeks i agar berada setelah indeks j
+                    cand_seq = seq[:i] + seq[i + 1:j + 1] + [u_curr] + seq[j + 1:]
+                    ok, cand_routes = _split_combined_seq_to_routes(
+                        cand_seq, tipe_arr, demand_arr, serv_arr, dist_matrix, t_mat, capacity, max_time, eval_cache
+                    )
+                    cand_dist = sum(r['total_distance'] for r in cand_routes) if ok else float('inf')
+
+                    if ok and cand_dist < best_dist - 1e-6:
+                        seq = cand_seq
+                        best_routes = cand_routes
+                        best_dist = cand_dist
+                        improved = True
+                        any_changed = True
+                        if record_logs:
+                            new_seq_str = "-".join([f"C{n}" for n in seq])
+                            logs.append(f"  ✅ **DITERIMA!** Rute diperbarui menjadi `{new_seq_str}` (Total Jarak: {best_dist:.0f} km)")
+                        break
+                    else:
+                        if record_logs:
+                            reason = "melanggar kendala kapasitas/waktu/urutan Backhaul" if not ok else f"total jarak baru ({cand_dist:.0f} km) tidak lebih minimum dari {best_dist:.0f} km"
+                            logs.append(f"  ⚠️ Cek kendala: {reason} → perubahan rute tidak dilakukan.")
+            if improved:
+                break
+
+    if record_logs:
+        if not any_changed:
+            logs.append(f"Hasil Semut ke-{ant_idx}: Tidak ada perubahan letak titik yang memperkecil total jarak (solusi tetap {best_dist:.0f} km).")
+        logs.append("")
+
+    for idx, r in enumerate(best_routes, 1):
+        r['route_num'] = idx
+    return best_routes, logs
+
+
+# --- ALGORITMA MACS (SESUAI REFERENSI PDF: KONSTRUKSI SEMUT -> INSERTION MOVE -> GLOBAL UPDATING) ---
+def run_macs_insertion(df, dist_matrix, time_matrix, capacity, max_time, params, initial_routes, progress_callback=None):
+    alpha = params['alpha']
+    beta = params['beta']
+    rho = params['rho']
+    q0 = params['q0']
+    num_ants = params['num_ants']
+    max_iter = params['max_iter']
+    num_nodes = len(df)
+    num_cust = num_nodes - 1
+
+    tipe_arr = df['Tipe'].to_numpy()
+    demand_arr = df['Demand'].to_numpy(dtype=float)
+    serv_arr = np.array([custom_round_val(x) for x in df['Service_Time']], dtype=float)
+    t_mat = np.vectorize(custom_round_val)(time_matrix)
+    eval_cache = {}
+
+    with np.errstate(divide='ignore'):
+        eta = np.where(dist_matrix == 0, 0.0, 1.0 / dist_matrix)
+
+    total_nn_dist = sum(r['total_distance'] for r in initial_routes)
+    tau0 = 1.0 / (num_cust * total_nn_dist) if (num_cust * total_nn_dist) > 0 else 0.0004
+    tau = np.full((num_nodes, num_nodes), tau0)
+
+    best_overall_routes = [dict(r) for r in initial_routes]
+    for idx, r in enumerate(best_overall_routes, 1):
+        r['route_num'] = idx
+    best_overall_dist = total_nn_dist
+
+    linehaul_base = set(np.where(tipe_arr == 1)[0])
+    backhaul_base = set(np.where(tipe_arr == 2)[0])
+    total_steps = max_iter * num_ants
+    step_done = 0
+    all_logs = []
+
+    for it in range(max_iter):
+        record_this_iter = (it == 0)
+        if record_this_iter:
+            all_logs.append(f"### **Tahap 1 & 2: Konstruksi Rute Semut & Local Search Insertion Move (Iterasi {it + 1})**")
+
+        iter_best_routes = None
+        iter_best_dist = float('inf')
+        iter_best_ant = 1
+
+        for ant in range(num_ants):
+            if progress_callback is not None:
+                progress_callback(step_done / total_steps, f"MACS (Insertion Move) — Iterasi {it + 1}/{max_iter}, Semut {ant + 1}/{num_ants}...")
+
+            unvisited_L = set(linehaul_base)
+            unvisited_B = set(backhaul_base)
+            ant_routes = []
+            tabu_list = [0]
+
+            while unvisited_L or unvisited_B:
+                curr_route = [0]
+                curr_node = 0
+                curr_load_L = 0.0
+                curr_load_B = 0.0
+                curr_time = 0.0
+                curr_dist = 0.0
+
+                while unvisited_L:
+                    candidates = list(unvisited_L)
+                    q = np.random.rand()
+
+                    if q <= q0:
+                        scores = [(c, (tau[curr_node][c] ** alpha) * (eta[curr_node][c] ** beta)) for c in candidates]
+                        scores.sort(key=lambda x: x[1], reverse=True)
+                        next_node = scores[0][0]
+                    else:
+                        probs = [(tau[curr_node][c] ** alpha) * (eta[curr_node][c] ** beta) for c in candidates]
+                        sum_p = sum(probs)
+                        probs = [p / sum_p for p in probs] if sum_p > 0 else [1.0 / len(candidates)] * len(candidates)
+                        next_node = np.random.choice(candidates, p=probs)
+
+                    demand = demand_arr[next_node]
+                    serv_t = serv_arr[next_node]
+                    t_trv = t_mat[curr_node][next_node]
+                    t_nxt = custom_round_val(curr_time + t_trv + serv_t)
+                    t_ret = t_mat[next_node][0]
+
+                    if (curr_load_L + demand <= capacity) and (t_nxt + t_ret <= max_time):
+                        segment_time = custom_round_val(t_trv + serv_t)
+                        delta_tau_loc = 1.0 / (segment_time * num_cust) if (segment_time * num_cust) > 0 else 0.0
+                        tau[curr_node][next_node] = (1.0 - rho) * tau[curr_node][next_node] + (rho * delta_tau_loc)
+
+                        curr_route.append(next_node)
+                        tabu_list.append(next_node)
+                        unvisited_L.remove(next_node)
+                        curr_load_L += demand
+                        curr_dist += dist_matrix[curr_node][next_node]
+                        curr_time = t_nxt
+                        curr_node = next_node
+                    else:
+                        break
+
+                while unvisited_B:
+                    candidates = list(unvisited_B)
+                    q = np.random.rand()
+
+                    if q <= q0:
+                        scores = [(c, (tau[curr_node][c] ** alpha) * (eta[curr_node][c] ** beta)) for c in candidates]
+                        scores.sort(key=lambda x: x[1], reverse=True)
+                        next_node = scores[0][0]
+                    else:
+                        probs = [(tau[curr_node][c] ** alpha) * (eta[curr_node][c] ** beta) for c in candidates]
+                        sum_p = sum(probs)
+                        probs = [p / sum_p for p in probs] if sum_p > 0 else [1.0 / len(candidates)] * len(candidates)
+                        next_node = np.random.choice(candidates, p=probs)
+
+                    demand = demand_arr[next_node]
+                    serv_t = serv_arr[next_node]
+                    t_trv = t_mat[curr_node][next_node]
+                    t_nxt = custom_round_val(curr_time + t_trv + serv_t)
+                    t_ret = t_mat[next_node][0]
+
+                    if (curr_load_B + demand <= capacity) and (t_nxt + t_ret <= max_time):
+                        segment_time = custom_round_val(t_trv + serv_t)
+                        delta_tau_loc = 1.0 / (segment_time * num_cust) if (segment_time * num_cust) > 0 else 0.0
+                        tau[curr_node][next_node] = (1.0 - rho) * tau[curr_node][next_node] + (rho * delta_tau_loc)
+
+                        curr_route.append(next_node)
+                        tabu_list.append(next_node)
+                        unvisited_B.remove(next_node)
+                        curr_load_B += demand
+                        curr_dist += dist_matrix[curr_node][next_node]
+                        curr_time = t_nxt
+                        curr_node = next_node
+                    else:
+                        break
+
+                if len(curr_route) > 1:
+                    t_ret = t_mat[curr_node][0]
+                    delta_tau_loc = 1.0 / (t_ret * num_cust) if (t_ret * num_cust) > 0 else 0.0
+                    tau[curr_node][0] = (1.0 - rho) * tau[curr_node][0] + (rho * delta_tau_loc)
+
+                    curr_route.append(0)
+                    curr_dist += dist_matrix[curr_node][0]
+                    curr_time = custom_round_val(curr_time + t_ret)
+
+                    ant_routes.append({
+                        'route_nodes': curr_route,
+                        'total_distance': curr_dist,
+                        'total_time': curr_time,
+                        'load_L': curr_load_L,
+                        'load_B': curr_load_B
+                    })
+                else:
+                    break
+
+            tabu_list.append(0)
+            if len(ant_routes) > 0:
+                if record_this_iter:
+                    raw_d = sum(r['total_distance'] for r in ant_routes)
+                    raw_t = custom_round_val(sum(r['total_time'] for r in ant_routes))
+                    tabu_str = "-".join([f"C{n}" for n in tabu_list])
+                    all_logs.append(f"• **Semut ke-{ant + 1}**: Tabu = `{tabu_str}` | Total Jarak Awal = {raw_d:.0f} km | Total Waktu = {raw_t:.2f} jam")
+
+                ant_routes, ins_logs = apply_insertion_move_pdf(
+                    ant_routes, tipe_arr, demand_arr, serv_arr, dist_matrix, t_mat,
+                    capacity, max_time, eval_cache, ant_idx=ant + 1, iter_idx=it + 1, record_logs=record_this_iter
+                )
+                if record_this_iter:
+                    all_logs.extend(ins_logs)
+
+            ant_tot_dist = sum(r['total_distance'] for r in ant_routes)
+            if ant_tot_dist < iter_best_dist and len(ant_routes) > 0:
+                iter_best_dist = ant_tot_dist
+                iter_best_routes = ant_routes
+                iter_best_ant = ant + 1
+
+            step_done += 1
+
+        if iter_best_routes is not None and iter_best_dist < best_overall_dist:
+            best_overall_dist = iter_best_dist
+            best_overall_routes = [dict(r) for r in iter_best_routes]
+            for idx, r in enumerate(best_overall_routes, 1):
+                r['route_num'] = idx
+
+        # Tahap 3: Global Updating Rule
+        if best_overall_routes is not None and best_overall_dist > 0:
+            best_total_time = custom_round_val(sum(r['total_time'] for r in best_overall_routes))
+            delta_tau_glob = 1.0 / best_total_time if best_total_time > 0 else (1.0 / best_overall_dist)
+
+            best_edges = set()
+            for r in best_overall_routes:
+                r_nodes = r['route_nodes']
+                for k in range(len(r_nodes) - 1):
+                    best_edges.add((r_nodes[k], r_nodes[k + 1]))
+
+            for u in range(num_nodes):
+                for v in range(num_nodes):
+                    if u == v:
+                        tau[u][v] = 0.0
+                    elif (u, v) in best_edges:
+                        tau[u][v] = (1.0 - alpha) * tau[u][v] + (alpha * delta_tau_glob)
+                    else:
+                        tau[u][v] = (1.0 - alpha) * tau[u][v]
+
+            if record_this_iter:
+                all_logs.append(f"### **Tahap 3: Global Updating Rule (Iterasi {it + 1})**")
+                all_logs.append(f"• Rute terbaik dipilih dari Semut ke-{iter_best_ant} dengan total jarak = {best_overall_dist:.0f} km dan total waktu tempuh = {best_total_time:.2f} jam.")
+                all_logs.append(f"• Δτ(i, j) = 1 / {best_total_time:.2f} = {delta_tau_glob:.4f}")
+                all_logs.append("• Matriks pheromone τ(i, j) diperbarui untuk sisi rute terbaik maupun penguapan sisi non-terbaik.")
+                all_logs.append("")
+
+    if progress_callback is not None:
+        progress_callback(1.0, "Optimasi MACS (Insertion Move) selesai!")
+
+    return best_overall_routes, all_logs, tau
 
 
 # --- ALGORITMA RVND (ALUR ASLI 100% + O(1) DISTANCE & CAPACITY PRUNING) ---
@@ -1262,7 +1573,7 @@ def run_macs_rvnd(df, dist_matrix, time_matrix, capacity, max_time, params, init
 
         for ant in range(num_ants):
             if progress_callback is not None:
-                progress_callback(step_done / total_steps, f"Memproses Iterasi {it + 1}/{max_iter} — Semut {ant + 1}/{num_ants}...")
+                progress_callback(step_done / total_steps, f"MACS-RVND — Iterasi {it + 1}/{max_iter}, Semut {ant + 1}/{num_ants}...")
 
             unvisited_L = set(linehaul_base)
             unvisited_B = set(backhaul_base)
@@ -1419,7 +1730,6 @@ def assign_routes_to_vehicles(routes, max_time):
     return vehicles
 
 def _resize_manual_table(existing_df, num_customers, include_coords=True):
-    """Menyesuaikan jumlah baris tabel manual menjadi 1 Depot + num_customers baris."""
     total_rows = 1 + int(num_customers)
     cols = ['Customer_ID', 'Tipe', 'X', 'Y', 'Demand', 'Service_Time'] if include_coords else ['Customer_ID', 'Tipe', 'Demand', 'Service_Time']
     
@@ -1525,11 +1835,11 @@ def show_home_page():
                     </div>
                     <div style="display: flex; align-items: center; gap: 12px; background: #f8fafc; padding: 10px 14px; border-radius: 8px; border: 1px solid #e2e8f0;">
                         <span style="background: #2e7d32; color: white; border-radius: 50%; width: 26px; height: 26px; display: flex; align-items: center; justify-content: center; font-weight: bold; font-size: 12px;">3</span>
-                        <span style="font-size: 13.5px; font-weight: 600; color: #334155;">Optimasi rute menggunakan Algoritma MACS-RVND.</span>
+                        <span style="font-size: 13.5px; font-weight: 600; color: #334155;">Optimasi rute menggunakan MACS (Insertion Move) dan/atau MACS-RVND.</span>
                     </div>
                     <div style="display: flex; align-items: center; gap: 12px; background: #f8fafc; padding: 10px 14px; border-radius: 8px; border: 1px solid #e2e8f0;">
                         <span style="background: #2e7d32; color: white; border-radius: 50%; width: 26px; height: 26px; display: flex; align-items: center; justify-content: center; font-weight: bold; font-size: 12px;">4</span>
-                        <span style="font-size: 13.5px; font-weight: 600; color: #334155;">Visualisasi graf rute akhir & hasil akhir solusi.</span>
+                        <span style="font-size: 13.5px; font-weight: 600; color: #334155;">Visualisasi graf rute akhir & hasil perbandingan solusi.</span>
                     </div>
                 </div>
             """, unsafe_allow_html=True)
@@ -1874,6 +2184,9 @@ def show_nn_page():
         routes, unvisited_L, unvisited_B, logs = run_nearest_neighbor(df, dist_matrix, time_matrix, capacity, max_time)
         st.session_state.nn_solution = routes
         st.session_state.nn_logs = logs
+        # Reset solusi optimasi sebelumnya jika NN dijalankan ulang dengan parameter baru
+        st.session_state.macs_only_solution = None
+        st.session_state.macs_solution = None
         
         if unvisited_L or unvisited_B:
             st.error(f"⚠️ Ada customer yang tidak dapat terlayani karena melebihi batasan Q={capacity} atau Tw={max_time} Jam. (Unvisited L: {list(unvisited_L)}, Unvisited B: {list(unvisited_B)})")
@@ -1942,17 +2255,17 @@ def show_nn_page():
             st.markdown(f'<div class="log-box">{log_html}</div>', unsafe_allow_html=True)
         
         st.divider()
-        if st.button("Proses MACS-RVND", type="primary", use_container_width=True):
+        if st.button("Lanjut ke Optimasi MACS / MACS-RVND ➔", type="primary", use_container_width=True):
             st.session_state.current_page = 4
             st.rerun()
 
 # ==========================================
-# 7. HALAMAN 4: OPTIMASI MACS-RVND
+# 7. HALAMAN 4: OPTIMASI MACS (INSERTION MOVE) & MACS-RVND
 # ==========================================
 def show_macs_rvnd_page():
     render_header_logo()
-    st.title("Optimasi MACS-RVND")
-    st.write("Pengaturan parameter algoritma **Multiple Ant Colony System - Random Variable Neighborhood Descent (MACS-RVND)** untuk pencarian solusi rute optimal.")
+    st.title("Optimasi MACS & MACS-RVND")
+    st.write("Pilih metode optimasi yang ingin dijalankan berdasarkan parameter algoritma di bawah ini. Anda dapat menjalankan **MACS (Insertion Move)**, **MACS-RVND**, atau **keduanya secara bergantian** tanpa mengulang input data.")
     
     if st.session_state.vrp_data is None or st.session_state.nn_solution is None:
         st.warning("⚠️ Solusi awal Nearest Neighbor belum terbentuk. Silakan jalankan proses Nearest Neighbor terlebih dahulu.")
@@ -1961,7 +2274,7 @@ def show_macs_rvnd_page():
             st.rerun()
         return
 
-    st.subheader("1. Parameter Algoritma MACS-RVND")
+    st.subheader("1. Parameter Algoritma")
     st.caption("Silakan atur nilai parameter komputasi algoritma di bawah ini:")
     
     col1, col2, col3 = st.columns(3)
@@ -1976,41 +2289,94 @@ def show_macs_rvnd_page():
         max_iter = st.number_input("Jumlah Iterasi (∑ iterasi)", min_value=1, value=2, step=1)
         
     st.divider()
-    
-    if st.button("PROSES MACS-RVND", type="primary", use_container_width=True):
-        params = {
-            'alpha': alpha,
-            'beta': beta,
-            'rho': rho,
-            'q0': q0,
-            'num_ants': num_ants,
-            'max_iter': max_iter
-        }
+    st.subheader("2. Eksekusi Metode Optimasi")
 
-        progress_bar = st.progress(0.0, text="Memulai komputasi MACS-RVND...")
+    params = {
+        'alpha': alpha,
+        'beta': beta,
+        'rho': rho,
+        'q0': q0,
+        'num_ants': num_ants,
+        'max_iter': max_iter
+    }
 
-        def update_prog(pct, text):
-            progress_bar.progress(min(max(pct, 0.0), 1.0), text=text)
+    col_btn1, col_btn2 = st.columns(2)
 
-        macs_routes = run_macs_rvnd(
-            df=st.session_state.vrp_data,
-            dist_matrix=st.session_state.dist_matrix,
-            time_matrix=st.session_state.time_matrix,
-            capacity=st.session_state.capacity,
-            max_time=st.session_state.max_time,
-            params=params,
-            initial_routes=st.session_state.nn_solution,
-            progress_callback=update_prog
-        )
+    with col_btn1:
+        st.info("**Metode 1: MACS (Local Search Insertion Move)**\n\nKonstruksi rute semut $\\rightarrow$ Optimalisasi *Insertion Move* $\\rightarrow$ *Global Updating Rule*.")
+        if st.button("🐜 PROSES MACS (INSERTION MOVE)", type="primary", use_container_width=True):
+            progress_bar = st.progress(0.0, text="Memulai komputasi MACS (Insertion Move)...")
 
-        progress_bar.empty()
-        st.session_state.macs_params = params
-        st.session_state.macs_solution = macs_routes
-        st.success("✅ Algoritma MACS-RVND berhasil diproses! Silakan klik tombol di bawah untuk melihat hasil final.")
+            def update_prog_macs(pct, text):
+                progress_bar.progress(min(max(pct, 0.0), 1.0), text=text)
 
-    if st.session_state.macs_solution is not None:
+            macs_only_routes, macs_only_logs, macs_only_tau = run_macs_insertion(
+                df=st.session_state.vrp_data,
+                dist_matrix=st.session_state.dist_matrix,
+                time_matrix=st.session_state.time_matrix,
+                capacity=st.session_state.capacity,
+                max_time=st.session_state.max_time,
+                params=params,
+                initial_routes=st.session_state.nn_solution,
+                progress_callback=update_prog_macs
+            )
+
+            progress_bar.empty()
+            st.session_state.macs_params = params
+            st.session_state.macs_only_solution = macs_only_routes
+            st.session_state.macs_only_logs = macs_only_logs
+            st.session_state.macs_only_tau = macs_only_tau
+            st.success("✅ Algoritma MACS (Insertion Move) berhasil diproses!")
+
+    with col_btn2:
+        st.info("**Metode 2: MACS-RVND (Hybrid Local Search)**\n\nKonstruksi rute semut $\\rightarrow$ *Random Variable Neighborhood Descent* (10 operator) $\\rightarrow$ *Global Updating*.")
+        if st.button("⚡ PROSES MACS-RVND", type="primary", use_container_width=True):
+            progress_bar = st.progress(0.0, text="Memulai komputasi MACS-RVND...")
+
+            def update_prog_rvnd(pct, text):
+                progress_bar.progress(min(max(pct, 0.0), 1.0), text=text)
+
+            macs_routes = run_macs_rvnd(
+                df=st.session_state.vrp_data,
+                dist_matrix=st.session_state.dist_matrix,
+                time_matrix=st.session_state.time_matrix,
+                capacity=st.session_state.capacity,
+                max_time=st.session_state.max_time,
+                params=params,
+                initial_routes=st.session_state.nn_solution,
+                progress_callback=update_prog_rvnd
+            )
+
+            progress_bar.empty()
+            st.session_state.macs_params = params
+            st.session_state.macs_solution = macs_routes
+            st.success("✅ Algoritma MACS-RVND berhasil diproses!")
+
+    # Ringkasan status eksekusi agar user tahu metode mana saja yang sudah siap dibandingkan
+    has_macs_only = st.session_state.macs_only_solution is not None
+    has_macs_rvnd = st.session_state.macs_solution is not None
+
+    if has_macs_only or has_macs_rvnd:
         st.divider()
-        if st.button("Lihat Output & Hasil Final ➔", type="primary", use_container_width=True):
+        st.subheader("3. Status Hasil Optimasi Tersimpan")
+        c_stat1, c_stat2 = st.columns(2)
+        with c_stat1:
+            if has_macs_only:
+                d_mo = sum(r['total_distance'] for r in st.session_state.macs_only_solution)
+                t_mo = custom_round_val(sum(r['total_time'] for r in st.session_state.macs_only_solution))
+                st.success(f"🐜 **MACS (Insertion Move):** Siap — Total Jarak **{d_mo:.0f} km** | Waktu **{t_mo:.2f} jam** ({len(st.session_state.macs_only_solution)} Trip)")
+            else:
+                st.warning("🐜 **MACS (Insertion Move):** Belum dijalankan")
+        with c_stat2:
+            if has_macs_rvnd:
+                d_mr = sum(r['total_distance'] for r in st.session_state.macs_solution)
+                t_mr = custom_round_val(sum(r['total_time'] for r in st.session_state.macs_solution))
+                st.success(f"⚡ **MACS-RVND:** Siap — Total Jarak **{d_mr:.0f} km** | Waktu **{t_mr:.2f} jam** ({len(st.session_state.macs_solution)} Trip)")
+            else:
+                st.warning("⚡ **MACS-RVND:** Belum dijalankan")
+
+        st.markdown("<br>", unsafe_allow_html=True)
+        if st.button("Lihat Output & Perbandingan Hasil Final ➔", type="primary", use_container_width=True):
             st.session_state.current_page = 5
             st.rerun()
 
@@ -2020,10 +2386,10 @@ def show_macs_rvnd_page():
 def show_output_page():
     render_header_logo()
     st.title("Output & Hasil Final Optimasi")
-    st.write("Halaman ini menyajikan perbandingan solusi awal (Nearest Neighbor) dengan hasil optimasi akhir (MACS-RVND).")
+    st.write("Halaman ini menyajikan perbandingan kinerja, rincian rute kendaraan, matriks pheromone, dan visualisasi graf dari metode yang telah diproses.")
     
     if st.session_state.nn_solution is None:
-        st.warning("⚠️ Solusi Rute belum tersedia. Silakan jalankan proses Nearest Neighbor dan MACS-RVND terlebih dahulu.")
+        st.warning("⚠️ Solusi Rute belum tersedia. Silakan jalankan proses Nearest Neighbor terlebih dahulu.")
         if st.button("Kembali ke Nearest Neighbor"):
             st.session_state.current_page = 3
             st.rerun()
@@ -2038,56 +2404,179 @@ def show_output_page():
     nn_dist = sum(r['total_distance'] for r in nn_routes)
     nn_time = custom_round_val(sum(r['total_time'] for r in nn_routes))
     
-    macs_routes = st.session_state.macs_solution if st.session_state.macs_solution is not None else nn_routes
-    macs_vehicles = assign_routes_to_vehicles(macs_routes, max_time)
-    macs_dist = sum(r['total_distance'] for r in macs_routes)
-    macs_time = custom_round_val(sum(r['total_time'] for r in macs_routes))
-    
-    st.subheader("1. Perbandingan Kinerja Solusi")
-    
-    col_c1, col_c2, col_c3 = st.columns(3)
-    
-    dist_diff = nn_dist - macs_dist
-    dist_pct = (dist_diff / nn_dist * 100) if nn_dist > 0 else 0
-    with col_c1:
-        st.metric("Total Jarak (NN vs MACS)", f"{macs_dist:.0f} km", delta=f"-{dist_diff:.0f} km ({dist_pct:.1f}%)" if dist_diff >= 0 else f"+{abs(dist_diff):.0f} km")
-        
-    time_diff = nn_time - macs_time
-    time_pct = (time_diff / nn_time * 100) if nn_time > 0 else 0
-    with col_c2:
-        st.metric("Total Waktu (NN vs MACS)", f"{macs_time:.2f} jam", delta=f"-{time_diff:.2f} jam ({time_pct:.1f}%)" if time_diff >= 0 else f"+{abs(time_diff):.2f} jam")
-        
-    veh_diff = len(nn_vehicles) - len(macs_vehicles)
-    with col_c3:
-        st.metric("Kebutuhan Kendaraan", f"{len(macs_vehicles)} Unit", delta=f"-{veh_diff} Unit" if veh_diff >= 0 else f"+{abs(veh_diff)} Unit")
+    has_macs_only = st.session_state.macs_only_solution is not None
+    has_macs_rvnd = st.session_state.macs_solution is not None
+
+    st.subheader("1. Tabel Perbandingan Kinerja Solusi")
+    compare_rows = [{
+        "Metode / Tahap Algoritma": "1. Nearest Neighbor (Solusi Awal)",
+        "Total Jarak (km)": f"{nn_dist:.0f}",
+        "Penghematan Jarak vs NN": "0 km (0.0%)",
+        "Total Waktu (Jam)": f"{nn_time:.2f}",
+        "Jumlah Trip": len(nn_routes),
+        "Jumlah Kendaraan": len(nn_vehicles)
+    }]
+
+    if has_macs_only:
+        mo_routes = st.session_state.macs_only_solution
+        mo_vehicles = assign_routes_to_vehicles(mo_routes, max_time)
+        mo_dist = sum(r['total_distance'] for r in mo_routes)
+        mo_time = custom_round_val(sum(r['total_time'] for r in mo_routes))
+        diff_mo = nn_dist - mo_dist
+        pct_mo = (diff_mo / nn_dist * 100) if nn_dist > 0 else 0.0
+        compare_rows.append({
+            "Metode / Tahap Algoritma": "2. MACS (Insertion Move)",
+            "Total Jarak (km)": f"{mo_dist:.0f}",
+            "Penghematan Jarak vs NN": f"-{diff_mo:.0f} km ({pct_mo:.1f}%)" if diff_mo >= 0 else f"+{abs(diff_mo):.0f} km",
+            "Total Waktu (Jam)": f"{mo_time:.2f}",
+            "Jumlah Trip": len(mo_routes),
+            "Jumlah Kendaraan": len(mo_vehicles)
+        })
+
+    if has_macs_rvnd:
+        mr_routes = st.session_state.macs_solution
+        mr_vehicles = assign_routes_to_vehicles(mr_routes, max_time)
+        mr_dist = sum(r['total_distance'] for r in mr_routes)
+        mr_time = custom_round_val(sum(r['total_time'] for r in mr_routes))
+        diff_mr = nn_dist - mr_dist
+        pct_mr = (diff_mr / nn_dist * 100) if nn_dist > 0 else 0.0
+        compare_rows.append({
+            "Metode / Tahap Algoritma": "3. MACS-RVND (Final)",
+            "Total Jarak (km)": f"{mr_dist:.0f}",
+            "Penghematan Jarak vs NN": f"-{diff_mr:.0f} km ({pct_mr:.1f}%)" if diff_mr >= 0 else f"+{abs(diff_mr):.0f} km",
+            "Total Waktu (Jam)": f"{mr_time:.2f}",
+            "Jumlah Trip": len(mr_routes),
+            "Jumlah Kendaraan": len(mr_vehicles)
+        })
+
+    st.dataframe(pd.DataFrame(compare_rows), use_container_width=True, hide_index=True)
+
+    if not has_macs_only and not has_macs_rvnd:
+        st.info("ℹ️ Belum ada hasil optimasi MACS maupun MACS-RVND yang dijalankan. Silakan kembali ke Halaman 4 untuk menjalankan optimasi.")
+        return
 
     st.divider()
-    
-    st.subheader("2. Visualisasi Graf Rute Final Optimasi MACS-RVND")
-    macs_filter_opts = ["Tampilkan Semua Rute"] + [f"Rute {r.get('route_num', i+1)}" for i, r in enumerate(macs_routes)]
-    macs_choice = st.selectbox("Filter Tampilan Rute (MACS-RVND):", macs_filter_opts, key="filter_graf_macs")
-    sel_macs_idx = None if macs_choice == "Tampilkan Semua Rute" else (macs_filter_opts.index(macs_choice) - 1)
 
-    fig_final = plot_routes_graph(df, macs_routes, "Graf Rute Optimal (MACS-RVND)", selected_route_idx=sel_macs_idx)
-    st.pyplot(fig_final)
-    plt.close(fig_final)
-    
-    st.divider()
-    
-    st.subheader("3. Rincian Alokasi Rute Final Kendaraan")
-    for v_idx, v_routes in enumerate(macs_vehicles, 1):
-        v_total_time = custom_round_val(sum(r['total_time'] for r in v_routes))
-        v_total_dist = sum(r['total_distance'] for r in v_routes)
-        
-        with st.expander(f"🚚 **KENDARAAN {v_idx}** — Waktu: {v_total_time:.2f} / {max_time:.2f} Jam | Jarak: {v_total_dist:.0f} km ({len(v_routes)} Trip)", expanded=True):
-            for r_idx, r in enumerate(v_routes, 1):
-                node_html = format_route_nodes_html(r['route_nodes'], df)
-                st.markdown(f"##### **Trip {r_idx}**")
-                st.markdown(f"• **Urutan Node:** {node_html}", unsafe_allow_html=True)
-                st.write(f"• **Muatan Linehaul:** {r['load_L']:.0f} / {capacity:.0f} | **Muatan Backhaul:** {r['load_B']:.0f} / {capacity:.0f}")
-                st.write(f"• **Jarak:** {r['total_distance']:.0f} km | **Durasi Trip:** {r['total_time']:.2f} jam")
-                if r_idx < len(v_routes):
-                    st.divider()
+    # Tampilkan Tab sesuai metode yang telah dijalankan
+    tab_titles = []
+    if has_macs_only:
+        tab_titles.append("🐜 Hasil MACS (Insertion Move)")
+    if has_macs_rvnd:
+        tab_titles.append("⚡ Hasil MACS-RVND")
+
+    tabs = st.tabs(tab_titles)
+    tab_idx = 0
+
+    # --- TAB MACS (INSERTION MOVE) ---
+    if has_macs_only:
+        with tabs[tab_idx]:
+            mo_routes = st.session_state.macs_only_solution
+            mo_vehicles = assign_routes_to_vehicles(mo_routes, max_time)
+            mo_dist = sum(r['total_distance'] for r in mo_routes)
+            mo_time = custom_round_val(sum(r['total_time'] for r in mo_routes))
+
+            c1, c2, c3, c4 = st.columns(4)
+            c1.metric("Total Jarak Tempuh", f"{mo_dist:.0f} km")
+            c2.metric("Total Waktu Tempuh", f"{mo_time:.2f} jam")
+            c3.metric("Jumlah Rute / Trip", f"{len(mo_routes)} Trip")
+            c4.metric("Jumlah Kendaraan", f"{len(mo_vehicles)} Unit")
+
+            st.subheader("Tabel Ringkasan Hasil Rute (MACS - Insertion Move)")
+            summary_table = []
+            for idx_r, r in enumerate(mo_routes, 1):
+                r_str = " - ".join([f"C{n}" for n in r['route_nodes']])
+                summary_table.append({
+                    "Rute / Trip": idx_r,
+                    "Urutan Rute": r_str,
+                    "Kapasitas Linehaul": f"{r['load_L']:.0f} / {capacity:.0f}",
+                    "Kapasitas Backhaul": f"{r['load_B']:.0f} / {capacity:.0f}",
+                    "Jarak (km)": f"{r['total_distance']:.0f}",
+                    "Waktu Tempuh (Jam)": f"{r['total_time']:.2f}"
+                })
+            st.dataframe(pd.DataFrame(summary_table), use_container_width=True, hide_index=True)
+
+            st.subheader("Visualisasi Graf Rute (MACS - Insertion Move)")
+            mo_filter_opts = ["Tampilkan Semua Rute"] + [f"Rute {r.get('route_num', i+1)}" for i, r in enumerate(mo_routes)]
+            mo_choice = st.selectbox("Filter Tampilan Rute (MACS):", mo_filter_opts, key="filter_graf_macs_only")
+            sel_mo_idx = None if mo_choice == "Tampilkan Semua Rute" else (mo_filter_opts.index(mo_choice) - 1)
+
+            fig_mo = plot_routes_graph(df, mo_routes, "Graf Rute Optimal (MACS - Insertion Move)", selected_route_idx=sel_mo_idx)
+            st.pyplot(fig_mo)
+            plt.close(fig_mo)
+
+            st.subheader("Rincian Alokasi Kendaraan (MACS - Insertion Move)")
+            for v_idx, v_routes in enumerate(mo_vehicles, 1):
+                v_total_time = custom_round_val(sum(r['total_time'] for r in v_routes))
+                v_total_dist = sum(r['total_distance'] for r in v_routes)
+                with st.expander(f"🚚 **KENDARAAN {v_idx}** — Waktu: {v_total_time:.2f} / {max_time:.2f} Jam | Jarak: {v_total_dist:.0f} km ({len(v_routes)} Trip)", expanded=True):
+                    for r_idx, r in enumerate(v_routes, 1):
+                        node_html = format_route_nodes_html(r['route_nodes'], df)
+                        st.markdown(f"##### **Trip {r_idx}**")
+                        st.markdown(f"• **Urutan Node:** {node_html}", unsafe_allow_html=True)
+                        st.write(f"• **Muatan Linehaul:** {r['load_L']:.0f} / {capacity:.0f} | **Muatan Backhaul:** {r['load_B']:.0f} / {capacity:.0f}")
+                        st.write(f"• **Jarak:** {r['total_distance']:.0f} km | **Durasi Trip:** {r['total_time']:.2f} jam")
+                        if r_idx < len(v_routes):
+                            st.divider()
+
+            if st.session_state.macs_only_tau is not None:
+                st.subheader("Matriks Pheromone Akhir τ(i, j) — ACS TIME")
+                node_lbls = [f"C{int(cid)}" for cid in df['Customer_ID']]
+                df_tau = pd.DataFrame(st.session_state.macs_only_tau, index=node_lbls, columns=node_lbls)
+                st.dataframe(df_tau.style.format("{:.6f}"), use_container_width=True)
+
+            if st.session_state.macs_only_logs:
+                with st.expander("📜 Lihat Log Perhitungan Insertion Move & Global Updating (Iterasi 1)", expanded=False):
+                    log_html = "<br>".join(st.session_state.macs_only_logs)
+                    st.markdown(f'<div class="log-box">{log_html}</div>', unsafe_allow_html=True)
+
+        tab_idx += 1
+
+    # --- TAB MACS-RVND ---
+    if has_macs_rvnd:
+        with tabs[tab_idx]:
+            macs_routes = st.session_state.macs_solution
+            macs_vehicles = assign_routes_to_vehicles(macs_routes, max_time)
+            macs_dist = sum(r['total_distance'] for r in macs_routes)
+            macs_time = custom_round_val(sum(r['total_time'] for r in macs_routes))
+
+            col_c1, col_c2, col_c3 = st.columns(3)
+            dist_diff = nn_dist - macs_dist
+            dist_pct = (dist_diff / nn_dist * 100) if nn_dist > 0 else 0
+            with col_c1:
+                st.metric("Total Jarak (NN vs MACS-RVND)", f"{macs_dist:.0f} km", delta=f"-{dist_diff:.0f} km ({dist_pct:.1f}%)" if dist_diff >= 0 else f"+{abs(dist_diff):.0f} km")
+                
+            time_diff = nn_time - macs_time
+            time_pct = (time_diff / nn_time * 100) if nn_time > 0 else 0
+            with col_c2:
+                st.metric("Total Waktu (NN vs MACS-RVND)", f"{macs_time:.2f} jam", delta=f"-{time_diff:.2f} jam ({time_pct:.1f}%)" if time_diff >= 0 else f"+{abs(time_diff):.2f} jam")
+                
+            veh_diff = len(nn_vehicles) - len(macs_vehicles)
+            with col_c3:
+                st.metric("Kebutuhan Kendaraan", f"{len(macs_vehicles)} Unit", delta=f"-{veh_diff} Unit" if veh_diff >= 0 else f"+{abs(veh_diff)} Unit")
+
+            st.subheader("Visualisasi Graf Rute Final Optimasi MACS-RVND")
+            macs_filter_opts = ["Tampilkan Semua Rute"] + [f"Rute {r.get('route_num', i+1)}" for i, r in enumerate(macs_routes)]
+            macs_choice = st.selectbox("Filter Tampilan Rute (MACS-RVND):", macs_filter_opts, key="filter_graf_macs")
+            sel_macs_idx = None if macs_choice == "Tampilkan Semua Rute" else (macs_filter_opts.index(macs_choice) - 1)
+
+            fig_final = plot_routes_graph(df, macs_routes, "Graf Rute Optimal (MACS-RVND)", selected_route_idx=sel_macs_idx)
+            st.pyplot(fig_final)
+            plt.close(fig_final)
+
+            st.subheader("Rincian Alokasi Rute Final Kendaraan (MACS-RVND)")
+            for v_idx, v_routes in enumerate(macs_vehicles, 1):
+                v_total_time = custom_round_val(sum(r['total_time'] for r in v_routes))
+                v_total_dist = sum(r['total_distance'] for r in v_routes)
+                
+                with st.expander(f"🚚 **KENDARAAN {v_idx}** — Waktu: {v_total_time:.2f} / {max_time:.2f} Jam | Jarak: {v_total_dist:.0f} km ({len(v_routes)} Trip)", expanded=True):
+                    for r_idx, r in enumerate(v_routes, 1):
+                        node_html = format_route_nodes_html(r['route_nodes'], df)
+                        st.markdown(f"##### **Trip {r_idx}**")
+                        st.markdown(f"• **Urutan Node:** {node_html}", unsafe_allow_html=True)
+                        st.write(f"• **Muatan Linehaul:** {r['load_L']:.0f} / {capacity:.0f} | **Muatan Backhaul:** {r['load_B']:.0f} / {capacity:.0f}")
+                        st.write(f"• **Jarak:** {r['total_distance']:.0f} km | **Durasi Trip:** {r['total_time']:.2f} jam")
+                        if r_idx < len(v_routes):
+                            st.divider()
 
 # ==========================================
 # 9. MAIN ROUTER LOGIC
